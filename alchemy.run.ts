@@ -11,6 +11,8 @@ export default Alchemy.Stack(
   { providers: Cloudflare.providers(), state: Cloudflare.state() },
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage;
+    const mcpToken = yield* Config.option(Config.Redacted("SKILLBERT_MCP_TOKEN"));
+    const githubToken = yield* Config.option(Config.Redacted("GITHUB_TOKEN"));
     const radiusKey = yield* Config.option(Config.Redacted("RADIUS_API_KEY"));
     const model = yield* Config.option(Config.String("PI_MODEL"));
 
@@ -23,8 +25,8 @@ export default Alchemy.Stack(
         INBOX: Cloudflare.DurableObject<Inbox>("Inbox", { storage: "sqlite" }),
         PI: Cloudflare.DurableObject<SkillbertPi>("SkillbertPi", { storage: "sqlite" }),
         SKILLS_REPOSITORY: Config.String("SKILLS_REPOSITORY"),
-        SKILLBERT_MCP_TOKEN: Config.Redacted("SKILLBERT_MCP_TOKEN"),
-        GITHUB_TOKEN: Config.Redacted("GITHUB_TOKEN"),
+        ...(Option.isSome(mcpToken) ? { SKILLBERT_MCP_TOKEN: mcpToken.value } : {}),
+        ...(Option.isSome(githubToken) ? { GITHUB_TOKEN: githubToken.value } : {}),
         ...(Option.isSome(radiusKey) ? { RADIUS_API_KEY: radiusKey.value } : {}),
         ...(Option.isSome(model) ? { PI_MODEL: model.value } : {}),
       },

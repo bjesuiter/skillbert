@@ -22,6 +22,8 @@ To enable background summaries, set the Worker secret `RADIUS_API_KEY` to a Radi
 
 ## Deploy with Alchemy
 
-Connect your Cloudflare account with `bun alchemy profile edit --add Cloudflare`. Provide `SKILLS_REPOSITORY`, `SKILLBERT_MCP_TOKEN`, and `GITHUB_TOKEN` in the deployment environment. `RADIUS_API_KEY` and `PI_MODEL` are optional. Alchemy binds the MCP token, GitHub token, and Radius key as Worker secrets.
+Connect your Cloudflare account with `bun alchemy profile edit --add Cloudflare`. Provide `SKILLS_REPOSITORY` in the deployment environment. Set `PI_MODEL` there if you want to override the default.
+
+In the deployed Worker's **Settings → Variables and Secrets**, add `SKILLBERT_MCP_TOKEN`, `GITHUB_TOKEN`, and `RADIUS_API_KEY` as secrets. The MCP endpoint requires its token, the GitHub token enables issue access, and the Radius key enables model work. You can also supply these secrets through the deployment environment if you want Alchemy to manage them.
 
 Run `bun run deploy --stage prod`. The command builds the Worker with tsdown and Alchemy uploads that bundle as-is, with the `INBOX` and `PI` SQLite Durable Object bindings. The `prod` stage uses the Worker name `skillbert`, and other stages get their own names. Alchemy manages deployment state in Cloudflare and may prompt to create its state store the first time. [Alchemy Cloudflare setup](https://alchemy.run/cloudflare/accounts-and-tokens/) · [Alchemy state store](https://alchemy.run/state-store/)
