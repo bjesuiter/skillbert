@@ -54,6 +54,9 @@ _Handoff artifact. An MCP receipt with the submission ID, status, and issue URL 
    - **Trusted.** Skillbert can decide whether to prepare a change or recommend closure.
 7. **Plan and implement.** For a supported update or new skill, make a separate `gemini-4-neon` call to plan the change before editing. The plan identifies the target files, the intended behavior, concise changes to the skill instructions, and how to verify the result. Apply the plan against the current version, run available checks, and open a linked pull request from a proposal branch. For an evidence-backed closure recommendation, post the reason and closing date and mention the owner. If work is blocked, record the blocker in MCP status.
    - **Planning clarification.** If the planning call finds an unresolved requirement that would materially change the edit, save and post its focused question in GitHub and pause planning. Keep the verified placement and source references with the question so an answer can resume planning directly when the evidence still applies.
+   - **Saved plan.** When no clarification is needed, save the completed plan in the Inbox Durable Object with the triage run ID and reviewed base SHA. Expose the plan, including intended behavior, files to change, and verification steps, through `get_submission_trace`. Continue with implementation once the plan is saved.
+   - **Plan format.** Store a structured result from Gemini. A clarification includes a focused question and the missing requirement. A ready plan contains a goal, allowed repository-relative paths, a short description of the change in each file, and verification steps. Skillbert supplies the run ID and reviewed base SHA. The plan is readable by an agent and remains separate from the edits the implementation session actually makes.
+   - **Implementation tools.** Start a separate Gemini 4 Neon Pi Durable session using the saved plan. Register repository tools backed by the submission's Daytona sandbox: list files, read files, replace an exact text range, create a file, inspect the working diff, and run a named repository check. Keep planning tools read-only. Validate the workspace's base SHA and confine writes to the approved plan paths. Treat a stale base or mismatched edit as a reason to reassess before continuing. Skillbert code creates the proposal branch and publishes the PR after checking the diff; the harness receives no GitHub write tools or arbitrary shell access.
    - **Uses.** The evidence review, the implementation plan, repository checks where available, and GitHub issue and pull request access.
    - **Trusted.** Skillbert can publish proposal branches, pull requests, and issue comments. The owner merges changes.
 
@@ -65,6 +68,8 @@ _Handoff artifact. A GitHub issue with a linked pull request or a comment that e
    - **Uses.** The GitHub issue, discussion, pull request, and the owner's judgment.
 
 ## Skillbert's follow-up turn
+
+Mark informational comments authored by Skillbert with the hidden HTML marker `<!-- skillbert:informational -->`. In the refresh step, recognize the marker only on comments from the configured Skillbert identity. Record the skip and bypass comment classification. Comments from the owner or other authors follow the regular comment handling even if they contain the same marker.
 
 Use one Clef Flash choice decision per new comment from another author, including an automated tool. Give it the original submission, previous placement and review outcome, the saved step and any open clarification question, and the new comment. Ask which action the comment warrants:
 
@@ -91,8 +96,16 @@ Run the same GitHub check every 15 minutes while a submission awaits a reply or 
 
 _Handoff artifact. The final state is visible in GitHub and in on-demand MCP status._
 
+## Sandbox workspace lifecycle
+
+Proposed workspace provider: Daytona persistent Linux container sandboxes. Keep MCP, the submission inbox, and orchestration on Cloudflare. The Inbox Durable Object stores the Daytona sandbox ID for each submission. [Daytona persistence](https://www.daytona.io/docs/en/persistence/) · [Daytona lifecycle](https://www.daytona.io/docs/en/sandboxes/)
+
+1. **Collect evidence.** Create one persistent sandbox per submission with Git and Bun, then clone the skills repository. Save the repository evidence and evaluated SHAs in the Inbox Durable Object. Stop the sandbox while models run or Skillbert waits. Keep automatic deletion and the wall-clock TTL disabled while the submission is active.
+2. **Start and work.** Start the same sandbox when Git or repository checks are needed. Its checkout, `.git` directory, and edits persist across stop and start. Fetch any changes and verify the intended base before editing. Stop again while waiting for a reply or PR review. Daytona can archive stopped container sandboxes during long waits and restore them on start. Stopped sandboxes incur disk charges. Archived container sandboxes are unbilled. [Daytona billing](https://www.daytona.io/docs/billing)
+3. **Clean up after merge.** Once GitHub confirms the submission's PR merged, delete the Daytona sandbox and clear its workspace reference. Preserve the submission, trace, and GitHub links in the Inbox Durable Object. Record cleanup in the trace and retry partial cleanup as needed.
+
 ## How it got here
 
 - **Existing process.** The owner noticed a needed change and opened a T3 Code thread in the skills repository. The agent edited the skill, merged it into `main`, and reinstalled the skills locally. There was no formal skill verification step.
-- **Implementation direction.** The MCP endpoint runs in a Cloudflare Worker. A SQLite Durable Object stores receipts and status. A second Durable Object runs `@earendil-works/pi-durable` and uses Radius for model calls. The Cloudflare `PiHarness` adapter handles its storage and wake-ups. The proposed Git workspace is a fresh Linux container per job. GitHub write credentials stay in the Worker, and notifications use a distinct GitHub identity. [Cloudflare Pi integration](https://developers.cloudflare.com/agents/harnesses/pi/) · [Cloudflare Git workspace example](https://developers.cloudflare.com/sandbox/commands/run-tests-from-a-git-repository/)
+- **Implementation direction.** The MCP endpoint runs in a Cloudflare Worker. A SQLite Durable Object stores receipts and status. A second Durable Object runs `@earendil-works/pi-durable` and uses Radius for model calls. The Cloudflare `PiHarness` adapter handles its storage and wake-ups. GitHub write credentials stay in the Worker, and notifications use a distinct GitHub identity. [Cloudflare Pi integration](https://developers.cloudflare.com/agents/harnesses/pi/)
 - **Later work.** PR feedback automation and automatic local installation can be designed separately. GitHub handles V1 notifications, and MCP provides status and debugging traces when asked.
