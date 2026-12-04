@@ -9,6 +9,27 @@ const issueSchema = v.object({
 });
 const issueListSchema = v.array(issueSchema);
 const commentListSchema = v.array(v.object({ body: v.nullable(v.string()) }));
+const pullRequestSchema = v.object({
+  url: v.pipe(v.string(), v.url()),
+  state: v.picklist(["OPEN", "CLOSED", "MERGED"]),
+});
+const issueActivitySchema = v.object({
+  state: v.picklist(["OPEN", "CLOSED"]),
+  closedByPullRequestsReferences: v.object({ nodes: v.array(pullRequestSchema) }),
+});
+const activityResponseSchema = v.object({
+  errors: v.optional(v.array(v.unknown()), []),
+  data: v.optional(
+    v.object({
+      repository: v.nullable(v.record(v.string(), v.nullable(issueActivitySchema))),
+    }),
+  ),
+});
+
+export interface IssueActivity {
+  issueState: "OPEN" | "CLOSED";
+  pullRequests: v.InferOutput<typeof pullRequestSchema>[];
+}
 
 class GitHubError extends Error {
   constructor(readonly status: number) {
@@ -20,14 +41,14 @@ export class GitHub {
   readonly #base: string;
 
   constructor(
-    repository: string,
+    private readonly repository: string,
     private readonly token: string,
   ) {
     this.#base = `https://api.github.com/repos/${repository}`;
   }
 
-  async #request(path: string, data?: object): Promise<Response> {
-    const response = await fetch(this.#base + path, {
+  async #request(url: string, data?: object): Promise<Response> {
+    const response = await fetch(url, {
       method: data ? "POST" : "GET",
       body: data ? JSON.stringify(data) : undefined,
       signal: AbortSignal.timeout(8_000),
@@ -43,13 +64,52 @@ export class GitHub {
     return response;
   }
 
+  async issueActivity(
+    issueNumbers: number[],
+    archived: boolean,
+  ): Promise<Map<number, IssueActivity | null>> {
+    const [owner, name] = this.repository.split("/");
+    const issues = issueNumbers.map(
+      (number, index) => `
+      issue${index}: issue(number: ${number}) {
+        state
+        closedByPullRequestsReferences(first: 100, includeClosedPrs: $archived) {
+          nodes { url state }
+        }
+      }
+    `,
+    );
+    const response = await this.#request("https://api.github.com/graphql", {
+      query: `query($owner: String!, $name: String!, $archived: Boolean!) {
+        repository(owner: $owner, name: $name) { ${issues.join("\n")} }
+      }`,
+      variables: { owner, name, archived },
+    });
+    const { data, errors } = v.parse(activityResponseSchema, await response.json());
+    if (errors.length || !data?.repository) throw new Error("GitHub issue status is unavailable.");
+    const repository = data.repository;
+    return new Map(
+      issueNumbers.map((number, index) => {
+        const issue = repository[`issue${index}`];
+        if (issue === undefined) throw new Error("GitHub omitted an issue from the response.");
+        return [
+          number,
+          issue && {
+            issueState: issue.state,
+            pullRequests: issue.closedByPullRequestsReferences.nodes,
+          },
+        ] as const;
+      }),
+    );
+  }
+
   async ensureIssue(record: SubmissionRecord, reconcile: boolean) {
     if (reconcile) {
       // Only scan issues created since receipt. The marker is the first line of the issue body.
       const since = new Date(record.createdAt - 60_000).toISOString();
       for (let page = 1; ; page++) {
         const response = await this.#request(
-          `/issues?state=all&since=${encodeURIComponent(since)}&per_page=100&page=${page}`,
+          `${this.#base}/issues?state=all&since=${encodeURIComponent(since)}&per_page=100&page=${page}`,
         );
         const issues = v.parse(issueListSchema, await response.json());
         const existing = issues.find(
@@ -60,7 +120,7 @@ export class GitHub {
       }
     }
 
-    const response = await this.#request("/issues", {
+    const response = await this.#request(`${this.#base}/issues`, {
       title: `Skill feedback: ${record.input.skill}`,
       body: issueBody(record),
     });
@@ -68,7 +128,7 @@ export class GitHub {
   }
 
   async ensureSummary(issueNumber: number, summary: string, id: string) {
-    const path = `/issues/${issueNumber}/comments`;
+    const path = `${this.#base}/issues/${issueNumber}/comments`;
     const summaryMarker = marker(`${id}:summary`);
     for (let page = 1; ; page++) {
       const response = await this.#request(`${path}?per_page=100&page=${page}`);

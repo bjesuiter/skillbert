@@ -86,18 +86,26 @@ export default {
         server.registerTool(
           "list_submissions",
           {
-            description: "List recent submissions in the Skillbert inbox.",
+            description:
+              "List recent submissions with an open GitHub issue or linked pull request, including ideas awaiting issue creation. Set archived to true to include closed work.",
             inputSchema: toStandardJsonSchema(
               v.object({
                 limit: v.optional(
                   v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(100)),
                   20,
                 ),
+                archived: v.optional(v.boolean(), false),
               }),
             ),
             annotations: { readOnlyHint: true },
           },
-          async ({ limit }) => result({ submissions: await inbox.listSubmissions(limit) }),
+          async ({ limit, archived }) => {
+            try {
+              return result({ submissions: await inbox.listSubmissions(limit, archived) });
+            } catch {
+              return result({ error: "Could not read the inbox and current GitHub status." }, true);
+            }
+          },
         );
         return server;
       },

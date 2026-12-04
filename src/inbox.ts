@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { SkillbertEnv } from "./env";
-import { GitHub } from "./github";
+import { GitHub, type IssueActivity } from "./github";
 import type { SubmissionInput, SubmissionRecord } from "./submission";
 
 const GITHUB_RETRY_MS = 60_000;
@@ -20,6 +20,7 @@ export class Inbox extends DurableObject<SkillbertEnv> {
         record TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS submissions_due ON submissions (retry_at);
+      CREATE INDEX IF NOT EXISTS submissions_newest ON submissions (created_at DESC, id DESC);
     `);
   }
 
@@ -30,14 +31,54 @@ export class Inbox extends DurableObject<SkillbertEnv> {
     return row ? (JSON.parse(row.record) as SubmissionRecord) : null;
   }
 
-  listSubmissions(limit: number) {
-    return this.ctx.storage.sql
-      .exec<{ record: string }>(
-        "SELECT record FROM submissions ORDER BY created_at DESC, id DESC LIMIT ?",
-        limit,
-      )
-      .toArray()
-      .map((row) => JSON.parse(row.record) as SubmissionRecord);
+  async listSubmissions(
+    limit: number,
+    archived: boolean,
+  ): Promise<Array<SubmissionRecord & Partial<IssueActivity>>> {
+    const submissions: Array<SubmissionRecord & Partial<IssueActivity>> = [];
+    let before: Pick<SubmissionRecord, "createdAt" | "id"> = {
+      createdAt: Number.MAX_SAFE_INTEGER,
+      id: "",
+    };
+    while (submissions.length < limit) {
+      const batch = this.ctx.storage.sql
+        .exec<{ record: string }>(
+          `SELECT record FROM submissions WHERE (created_at, id) < (?, ?)
+           ORDER BY created_at DESC, id DESC LIMIT ?`,
+          before.createdAt,
+          before.id,
+          archived ? Math.min(20, limit - submissions.length) : 20,
+        )
+        .toArray()
+        .map((row) => JSON.parse(row.record) as SubmissionRecord);
+      if (!batch.length) break;
+
+      const issueNumbers = batch.flatMap(({ issueNumber }) =>
+        issueNumber === undefined ? [] : [issueNumber],
+      );
+      const token = this.env.GITHUB_TOKEN;
+      if (issueNumbers.length && !token) throw new Error("GitHub access is unavailable.");
+      const activity =
+        issueNumbers.length && token
+          ? await new GitHub(batch[0].input.repository, token).issueActivity(issueNumbers, archived)
+          : undefined;
+      for (const submission of batch) {
+        if (submission.issueNumber === undefined) {
+          submissions.push(submission);
+          continue;
+        }
+        const issue = activity?.get(submission.issueNumber);
+        if (
+          archived ||
+          issue?.issueState === "OPEN" ||
+          issue?.pullRequests.some((pr) => pr.state === "OPEN")
+        ) {
+          submissions.push({ ...submission, ...issue });
+        }
+      }
+      before = batch[batch.length - 1];
+    }
+    return submissions.slice(0, limit);
   }
 
   async submit(input: SubmissionInput) {

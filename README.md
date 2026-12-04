@@ -14,7 +14,9 @@ Run `bun install`, `bun run check`, and `bun run test`. The checks use oxlint, o
 
 `bun run build` bundles the Worker with tsdown into `dist/index.js`. The tests run this bundle in a local Workers runtime with simulated GitHub and model responses. Wrangler provides local development and runtime type generation.
 
-For a local Worker, set `SKILLS_REPOSITORY` to `owner/repo` and configure `SKILLBERT_MCP_TOKEN` and `GITHUB_TOKEN` as secrets. The GitHub identity needs issue access. Clients call `/mcp` with the bearer token and can use `submit_skill_change`, `get_submission`, and `list_submissions`.
+For a local Worker, set `SKILLS_REPOSITORY` to `owner/repo` and configure `SKILLBERT_MCP_TOKEN` and `GITHUB_TOKEN` as secrets. The GitHub identity needs issue write access and pull request read access. Clients call `/mcp` with the bearer token and can use `submit_skill_change`, `get_submission`, and `list_submissions`.
+
+`list_submissions` includes ideas awaiting issue creation and submissions with an open GitHub issue or linked pull request. Pass `archived: true` to include closed issues and closed or merged pull requests.
 
 To enable background summaries, set the Worker secret `RADIUS_API_KEY` to a Radius API key. A dedicated service account lets you set a budget for Skillbert. Summaries use the Radius `cheap` alias by default. Set `PI_MODEL=balanced` for a stronger model, or `PI_MODEL=deepseek-v4.1-flash` to pin that specific model. Radius can change the models behind its aliases. Without a key, issues still open and MCP shows `waiting_for_model`. [Radius API keys and budgets](https://radius.earendil.com/docs/organizations)
 

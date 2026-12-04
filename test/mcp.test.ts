@@ -75,6 +75,13 @@ const input = {
 test("MCP returns the issue and preserves the original even without model credentials", async () => {
   const issues: Array<{ title: string; body: string }> = [];
   const worker = runtime(async (request) => {
+    if (request.url === "https://api.github.com/graphql") {
+      return FixtureResponse.json({
+        data: {
+          repository: { issue0: { state: "OPEN", closedByPullRequestsReferences: { nodes: [] } } },
+        },
+      });
+    }
     if (
       request.method !== "POST" ||
       request.url !== "https://api.github.com/repos/test/skills/issues"
@@ -135,6 +142,79 @@ test("MCP returns the issue and preserves the original even without model creden
   }
 }, 15_000);
 
+test("the inbox filters closed work before applying the limit and includes it on request", async () => {
+  const raisedIssues = [
+    { state: "OPEN", pullRequests: [] },
+    {
+      state: "CLOSED",
+      pullRequests: [{ state: "OPEN", url: "https://github.com/test/skills/pull/42" }],
+    },
+    {
+      state: "CLOSED",
+      pullRequests: [{ state: "MERGED", url: "https://github.com/test/skills/pull/43" }],
+    },
+  ];
+  let issueNumber = 0;
+  const worker = runtime(async (request) => {
+    if (
+      request.url === "https://api.github.com/repos/test/skills/issues" &&
+      request.method === "POST"
+    ) {
+      const { body } = (await request.json()) as { body: string };
+      const number = ++issueNumber;
+      return FixtureResponse.json({
+        number,
+        html_url: `https://github.com/test/skills/issues/${number}`,
+        body,
+      });
+    }
+    if (request.url === "https://api.github.com/graphql") {
+      const { query, variables } = (await request.json()) as {
+        query: string;
+        variables: { archived: boolean };
+      };
+      const repository = Object.fromEntries(
+        [...query.matchAll(/(issue\d+): issue\(number: (\d+)\)/g)].map(([, alias, number]) => {
+          const { state, pullRequests } = raisedIssues[Number(number) - 1];
+          return [
+            alias,
+            {
+              state,
+              closedByPullRequestsReferences: {
+                nodes: pullRequests.filter((pr) => variables.archived || pr.state === "OPEN"),
+              },
+            },
+          ];
+        }),
+      );
+      return FixtureResponse.json({ data: { repository } });
+    }
+    return new FixtureResponse(null, { status: 404 });
+  });
+  try {
+    const [openIssue, openPullRequest, mergedPullRequest] = await Array.fromAsync(
+      raisedIssues,
+      async (_, index) => {
+        const requestId = `00000000-0000-4000-8000-00000000000${index + 1}`;
+        return call(worker, "submit_skill_change", { ...input, requestId });
+      },
+    );
+    const active = await call(worker, "list_submissions", { limit: 2 });
+    expect(active.submissions).toMatchObject([
+      { id: openPullRequest.id, issueState: "CLOSED", pullRequests: [{ state: "OPEN" }] },
+      { id: openIssue.id, issueState: "OPEN" },
+    ]);
+    const includingArchived = await call(worker, "list_submissions", { archived: true });
+    expect(includingArchived.submissions).toMatchObject([
+      { id: mergedPullRequest.id, issueState: "CLOSED", pullRequests: [{ state: "MERGED" }] },
+      { id: openPullRequest.id },
+      { id: openIssue.id },
+    ]);
+  } finally {
+    await worker.dispose();
+  }
+}, 15_000);
+
 test("an accepted submission is still visible after restart during a GitHub outage", async () => {
   const persistencePath = await mkdtemp(join(tmpdir(), "skillbert-"));
   const outage = () => new FixtureResponse(null, { status: 503 });
@@ -148,6 +228,9 @@ test("an accepted submission is still visible after restart during a GitHub outa
     worker = runtime(outage, {}, persistencePath);
     const saved = await call(worker, "get_submission", { id: requestId });
     expect(saved).toMatchObject({ id: requestId, status: "waiting_for_github", input });
+    expect((await call(worker, "list_submissions", {})).submissions).toMatchObject([
+      { id: requestId, status: "waiting_for_github" },
+    ]);
   } finally {
     await worker.dispose();
     await rm(persistencePath, { recursive: true, force: true });
