@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "skillbert",
+  "main": "dist/index.js",
+  "no_bundle": true,
+  "build": { "command": "bun run build" },
+  "compatibility_date": "2026-12-04",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "INBOX", "class_name": "Inbox" },
+      { "name": "PI", "class_name": "SkillbertPi" },
+    ],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Inbox", "SkillbertPi"] }],
+}

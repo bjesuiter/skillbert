@@ -1,5 +1,25 @@
 # Skillbert
 
-Skillbert is a planned skill-maintenance agent. From any project, you can ask your agent to hand off a skill issue via MCP and get back a small, reviewable proposal or a reason to leave the skill alone.
+Skillbert is a planned skill-maintenance agent. From any project, you can ask your agent to submit an idea for an existing skill over MCP. Skillbert returns a GitHub issue link and works through the inbox in the background. You can check its status through MCP and review any proposed change in GitHub.
 
 The goal is to capture improvements while they’re fresh and get back to work without making skill maintenance a second job.
+
+See the [V1 workflow map](docs/workflow.md).
+
+## Local implementation
+
+The Worker currently handles MCP intake and status, GitHub issue creation, and background summaries through Pi Durable. Repository checkout, change proposals, and automatic issue closure are described in the workflow map.
+
+Run `bun install`, `bun run check`, and `bun run test`. The checks use oxlint, oxfmt, and TypeScript. Run `bun run format` to apply formatting.
+
+`bun run build` bundles the Worker with tsdown into `dist/index.js`. The tests run this bundle in a local Workers runtime with simulated GitHub and model responses. Wrangler provides local development and runtime type generation.
+
+For a local Worker, set `SKILLS_REPOSITORY` to `owner/repo` and configure `SKILLBERT_MCP_TOKEN` and `GITHUB_TOKEN` as secrets. The GitHub identity needs issue access. Clients call `/mcp` with the bearer token and can use `submit_skill_change`, `get_submission`, and `list_submissions`.
+
+To enable background summaries, set the Worker secret `RADIUS_API_KEY` to a Radius API key. A dedicated service account lets you set a budget for Skillbert. Summaries use the Radius `cheap` alias by default. Set `PI_MODEL=balanced` for a stronger model, or `PI_MODEL=deepseek-v4.1-flash` to pin that specific model. Radius can change the models behind its aliases. Without a key, issues still open and MCP shows `waiting_for_model`. [Radius API keys and budgets](https://radius.earendil.com/docs/organizations)
+
+## Deploy with Alchemy
+
+Connect your Cloudflare account with `bun alchemy profile edit --add Cloudflare`. Provide `SKILLS_REPOSITORY`, `SKILLBERT_MCP_TOKEN`, and `GITHUB_TOKEN` in the deployment environment. `RADIUS_API_KEY` and `PI_MODEL` are optional. Alchemy binds the MCP token, GitHub token, and Radius key as Worker secrets.
+
+Run `bun run deploy --stage prod`. The command builds the Worker with tsdown and Alchemy uploads that bundle as-is, with the `INBOX` and `PI` SQLite Durable Object bindings. The `prod` stage uses the Worker name `skillbert`, and other stages get their own names. Alchemy manages deployment state in Cloudflare and may prompt to create its state store the first time. [Alchemy Cloudflare setup](https://alchemy.run/cloudflare/accounts-and-tokens/) · [Alchemy state store](https://alchemy.run/state-store/)
