@@ -1,10 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import type { SkillbertEnv } from "./env";
 import { GitHub, type IssueActivity } from "./github";
+import { DEFAULT_SUMMARY_MODEL, summaryPrompt } from "./pi";
 import type { SubmissionInput, SubmissionRecord } from "./submission";
+import { Triage, type TriageRun } from "./triage";
 
 const GITHUB_RETRY_MS = 60_000;
 const MODEL_RETRY_MS = 5 * 60_000;
+const TRACE_PAGE_SIZE = 8;
 
 export class Inbox extends DurableObject<SkillbertEnv> {
   readonly #active = new Map<string, Promise<SubmissionRecord>>();
@@ -21,14 +24,83 @@ export class Inbox extends DurableObject<SkillbertEnv> {
       );
       CREATE INDEX IF NOT EXISTS submissions_due ON submissions (retry_at);
       CREATE INDEX IF NOT EXISTS submissions_newest ON submissions (created_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS triage_runs (
+        submission_id TEXT PRIMARY KEY,
+        run TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS trace_events (
+        cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+        submission_id TEXT NOT NULL,
+        event TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS trace_events_submission ON trace_events (submission_id, cursor);
     `);
   }
 
-  getSubmission(id: string) {
+  #submission(id: string) {
     const row = this.ctx.storage.sql
       .exec<{ record: string }>("SELECT record FROM submissions WHERE id = ?", id)
       .toArray()[0];
     return row ? (JSON.parse(row.record) as SubmissionRecord) : null;
+  }
+
+  getSubmission(id: string) {
+    const submission = this.#submission(id);
+    if (!submission) return null;
+    const run = this.#getRun(id);
+    return {
+      ...submission,
+      runId: run?.id,
+      stage: run?.stage,
+      question: run?.question,
+      plan: run?.plan,
+    };
+  }
+
+  getTrace(id: string, cursor: number) {
+    const submission = this.getSubmission(id);
+    if (!submission) return null;
+    const rows = this.ctx.storage.sql
+      .exec<{ cursor: number; event: string }>(
+        `SELECT cursor, event FROM trace_events WHERE submission_id = ? AND cursor > ?
+         ORDER BY cursor LIMIT ?`,
+        id,
+        cursor,
+        TRACE_PAGE_SIZE + 1,
+      )
+      .toArray();
+    const page = rows.slice(0, TRACE_PAGE_SIZE);
+    return {
+      id,
+      status: submission.status,
+      plan: submission.plan,
+      events: page.map((row) => ({ ...JSON.parse(row.event), cursor: row.cursor })),
+      nextCursor: rows.length > TRACE_PAGE_SIZE ? page.at(-1)?.cursor : undefined,
+    };
+  }
+
+  #getRun(id: string) {
+    const row = this.ctx.storage.sql
+      .exec<{ run: string }>("SELECT run FROM triage_runs WHERE submission_id = ?", id)
+      .toArray()[0];
+    return row ? (JSON.parse(row.run) as TriageRun) : undefined;
+  }
+
+  #saveRun(id: string, run: TriageRun) {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO triage_runs (submission_id, run) VALUES (?, ?)
+       ON CONFLICT(submission_id) DO UPDATE SET run = excluded.run`,
+      id,
+      JSON.stringify(run),
+    );
+  }
+
+  #trace(id: string, stage: string, event: object, runId?: string) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO trace_events (submission_id, event) VALUES (?, ?)",
+      id,
+      JSON.stringify({ at: Date.now(), runId, stage, ...event }),
+    );
   }
 
   async listSubmissions(
@@ -83,13 +155,19 @@ export class Inbox extends DurableObject<SkillbertEnv> {
 
   async submit(input: SubmissionInput) {
     const id = input.requestId;
-    const existing = this.getSubmission(id);
+    const existing = this.#submission(id);
     if (existing) {
       if (JSON.stringify(existing.input) !== JSON.stringify(input)) {
         throw new Error("This request ID belongs to another submission.");
       }
       const active = this.#active.get(id);
       if (active) return active;
+      if (existing.status === "ready_for_triage" && this.env.DAYTONA_API_KEY) {
+        this.ctx.storage.transactionSync(() => {
+          this.#queueTriage(existing);
+          this.#save(existing);
+        });
+      }
       if (existing.retryAt !== null) await this.#schedule();
       return existing;
     }
@@ -104,6 +182,11 @@ export class Inbox extends DurableObject<SkillbertEnv> {
       retryAt: null,
       modelAttempt: 0,
     };
+    this.#trace(record.id, "intake", {
+      phase: "completed",
+      input,
+      reason: "The submission was accepted.",
+    });
     return this.#process(record, false);
   }
 
@@ -157,27 +240,43 @@ export class Inbox extends DurableObject<SkillbertEnv> {
     record.retryAt = Date.now() + (record.issueUrl ? MODEL_RETRY_MS : GITHUB_RETRY_MS);
     this.#save(record);
     await this.#schedule();
+    const triage = this.#getRun(record.id);
+    if (triage) return this.#advanceTriage(record, triage);
     if (record.issueNumber !== undefined && record.summary) {
       try {
         if (!this.env.GITHUB_TOKEN) throw new Error("Missing GitHub access.");
-        await new GitHub(record.input.repository, this.env.GITHUB_TOKEN).ensureSummary(
+        const url = await new GitHub(record.input.repository, this.env.GITHUB_TOKEN).ensureSummary(
           record.issueNumber,
           record.summary,
           record.id,
         );
         record.status = "ready_for_triage";
-        record.reason = undefined;
+        record.reason = "Set DAYTONA_API_KEY to enable repository triage.";
         record.retryAt = null;
+        this.ctx.storage.transactionSync(() => {
+          this.#trace(record.id, "publish_summary", { phase: "completed", output: { url } });
+          if (this.env.DAYTONA_API_KEY) this.#queueTriage(record);
+          this.#save(record);
+        });
       } catch {
         record.reason = "The summary is saved. Skillbert will retry posting it to GitHub.";
         record.retryAt = Date.now() + GITHUB_RETRY_MS;
       }
     } else if (record.issueUrl) {
+      this.#trace(record.id, "summary", {
+        phase: "started",
+        model: this.env.PI_MODEL ?? DEFAULT_SUMMARY_MODEL,
+        input: { prompt: summaryPrompt(record.input.original) },
+      });
       const result = await this.env.PI.getByName("radius").summarize(
         record.id,
         record.modelAttempt,
         record.input.original,
       );
+      this.#trace(record.id, "summary", {
+        phase: result.summary ? "completed" : "failed",
+        output: result,
+      });
       if (result.summary !== undefined) {
         record.summary = result.summary;
         record.status = "publishing_summary";
@@ -200,11 +299,83 @@ export class Inbox extends DurableObject<SkillbertEnv> {
         record.status = "queued";
         record.reason = undefined;
         record.retryAt = Date.now();
+        this.#trace(record.id, "create_issue", {
+          phase: "completed",
+          output: { number: issue.number, url: issue.html_url },
+        });
       } catch {
         record.reason = "GitHub issue creation is pending. Skillbert will retry.";
+        this.#trace(record.id, "create_issue", { phase: "failed", reason: record.reason });
       }
     }
     this.#save(record);
+    await this.#schedule();
+    return record;
+  }
+
+  #queueTriage(record: SubmissionRecord) {
+    const run: TriageRun = {
+      id: crypto.randomUUID(),
+      stage: "repository_evidence",
+      attempt: 0,
+      catalog: [],
+    };
+    this.#saveRun(record.id, run);
+    record.status = "triaging";
+    record.reason = undefined;
+    record.retryAt = Date.now();
+    this.#trace(
+      record.id,
+      "queue_triage",
+      {
+        phase: "completed",
+        reason: "The summary is published and the repository workspace is configured.",
+      },
+      run.id,
+    );
+  }
+
+  async #advanceTriage(record: SubmissionRecord, run: TriageRun) {
+    const stage = run.stage;
+    try {
+      record.status = await new Triage(this.env, record, run, (stage, event) => {
+        this.#trace(record.id, stage, event, run.id);
+      }).advance();
+      record.reason = undefined;
+      record.retryAt = run.stage === "done" ? null : Date.now();
+    } catch (error) {
+      record.reason = run.plan
+        ? "The plan is saved. Skillbert will retry publishing its summary."
+        : "Triage is pending. Skillbert will retry the current stage.";
+      // Re-read the last durable step so a failed attempt cannot advance a partially changed run.
+      run = this.#getRun(record.id) ?? run;
+      this.#trace(
+        record.id,
+        run.stage,
+        {
+          phase: "failed",
+          reason: error instanceof Error ? error.message : "The triage step failed.",
+        },
+        run.id,
+      );
+      run.attempt++;
+    }
+    this.ctx.storage.transactionSync(() => {
+      this.#saveRun(record.id, run);
+      this.#save(record);
+      if (stage === "planning" && run.plan && run.stage === "summarize_plan") {
+        this.#trace(
+          record.id,
+          "plan_checkpoint",
+          {
+            phase: "completed",
+            output: run.plan,
+            reason: "The plan is durable. Editing requires a separate implementation run.",
+          },
+          run.id,
+        );
+      }
+    });
     await this.#schedule();
     return record;
   }

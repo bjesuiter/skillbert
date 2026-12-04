@@ -14,6 +14,8 @@ export default Alchemy.Stack(
     const mcpToken = yield* Config.option(Config.Redacted("SKILLBERT_MCP_TOKEN"));
     const githubToken = yield* Config.option(Config.Redacted("GITHUB_TOKEN"));
     const radiusKey = yield* Config.option(Config.Redacted("RADIUS_API_KEY"));
+    const daytonaKey = yield* Config.option(Config.Redacted("DAYTONA_API_KEY"));
+    const daytonaSnapshot = yield* Config.option(Config.String("DAYTONA_SNAPSHOT"));
     const model = yield* Config.option(Config.String("PI_MODEL"));
 
     const worker = yield* Cloudflare.Worker("Worker", {
@@ -28,6 +30,8 @@ export default Alchemy.Stack(
         ...(Option.isSome(mcpToken) ? { SKILLBERT_MCP_TOKEN: mcpToken.value } : {}),
         ...(Option.isSome(githubToken) ? { GITHUB_TOKEN: githubToken.value } : {}),
         ...(Option.isSome(radiusKey) ? { RADIUS_API_KEY: radiusKey.value } : {}),
+        ...(Option.isSome(daytonaKey) ? { DAYTONA_API_KEY: daytonaKey.value } : {}),
+        ...(Option.isSome(daytonaSnapshot) ? { DAYTONA_SNAPSHOT: daytonaSnapshot.value } : {}),
         ...(Option.isSome(model) ? { PI_MODEL: model.value } : {}),
       },
     });

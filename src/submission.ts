@@ -15,7 +15,7 @@ export const submissionInput = v.object({
     v.description("Reuse this UUID when retrying the same submission."),
   ),
   repository: repositoryName,
-  skill: v.pipe(v.string(), v.minLength(1), v.maxLength(200), v.regex(/^[^\r\n]+$/)),
+  skill: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(200), v.regex(/^[^\r\n]+$/))),
   installedCommit: v.pipe(v.string(), v.regex(/^[\dA-Fa-f]{40}$/)),
   original: v.pipe(v.string(), v.minLength(1), v.maxLength(16_000), v.regex(/\S/)),
 });
@@ -26,7 +26,11 @@ export type SubmissionStatus =
   | "queued"
   | "waiting_for_model"
   | "publishing_summary"
-  | "ready_for_triage";
+  | "ready_for_triage"
+  | "triaging"
+  | "needs_clarification"
+  | "triage_complete"
+  | "plan_ready";
 
 export interface SubmissionRecord {
   id: string;
@@ -50,7 +54,7 @@ export function issueBody(record: SubmissionRecord) {
   return [
     marker(record.id),
     `**Repository:** ${record.input.repository}`,
-    `**Skill:** ${escapeInline(record.input.skill)}`,
+    ...(record.input.skill ? [`**Skill:** ${escapeInline(record.input.skill)}`] : []),
     `**Installed commit:** \`${record.input.installedCommit}\``,
     "",
     "### Original submission",

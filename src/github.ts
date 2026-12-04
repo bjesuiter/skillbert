@@ -8,7 +8,34 @@ const issueSchema = v.object({
   pull_request: v.optional(v.unknown()),
 });
 const issueListSchema = v.array(issueSchema);
-const commentListSchema = v.array(v.object({ body: v.nullable(v.string()) }));
+const commentSchema = v.object({
+  body: v.nullable(v.string()),
+  html_url: v.optional(v.string()),
+});
+const commentListSchema = v.array(commentSchema);
+const relatedSchema = v.object({
+  total_count: v.optional(v.number()),
+  incomplete_results: v.optional(v.boolean()),
+  items: v.array(
+    v.object({
+      number: v.number(),
+      title: v.string(),
+      body: v.nullable(v.string()),
+      state: v.picklist(["open", "closed"]),
+      html_url: v.string(),
+      pull_request: v.optional(v.object({ merged_at: v.optional(v.nullable(v.string())) })),
+    }),
+  ),
+});
+
+export interface RelatedWork {
+  id: string;
+  type: "issue" | "pull_request";
+  state: "open" | "closed" | "merged";
+  title: string;
+  url: string;
+  text: string;
+}
 const pullRequestSchema = v.object({
   url: v.pipe(v.string(), v.url()),
   state: v.picklist(["OPEN", "CLOSED", "MERGED"]),
@@ -121,23 +148,110 @@ export class GitHub {
     }
 
     const response = await this.#request(`${this.#base}/issues`, {
-      title: `Skill feedback: ${record.input.skill}`,
+      title: record.input.skill ? `Skill feedback: ${record.input.skill}` : "New skill feedback",
       body: issueBody(record),
     });
     return v.parse(issueSchema, await response.json());
   }
 
   async ensureSummary(issueNumber: number, summary: string, id: string) {
+    return this.ensureInformationalComment(
+      issueNumber,
+      `${id}:summary`,
+      "Submission summary",
+      summary,
+    );
+  }
+
+  async relatedWork(skill: string | undefined, original: string, issueNumber: number) {
+    // Search with bounded repository-scoped terms that cannot change the query qualifiers.
+    const terms = new Set(
+      (
+        skill
+          ?.split("/")
+          .filter((part) => part !== "SKILL.md")
+          .at(-1) ?? ""
+      ).match(/[\w-]{3,}/g) ?? [],
+    );
+    for (const word of original.toLowerCase().match(/[a-z][a-z-]{4,}/g) ?? []) {
+      if (terms.size >= 4) break;
+      if (
+        ![
+          "about",
+          "after",
+          "before",
+          "could",
+          "should",
+          "skill",
+          "their",
+          "these",
+          "there",
+          "which",
+          "would",
+        ].includes(word)
+      )
+        terms.add(word);
+    }
+    const queries = (terms.size ? [...terms].slice(0, 4) : [""]).map((term) =>
+      `repo:${this.repository} in:title,body ${term}`.trim(),
+    );
+    const items = new Map<number, RelatedWork>();
+    const coverage = [];
+    for (const query of queries) {
+      const url = new URL("https://api.github.com/search/issues");
+      url.searchParams.set("q", query);
+      url.searchParams.set("per_page", "8");
+      const response = await this.#request(url.toString());
+      const result = v.parse(relatedSchema, await response.json());
+      coverage.push({
+        query,
+        examined: result.items.length,
+        total: result.total_count,
+        incomplete: result.incomplete_results,
+      });
+      for (const item of result.items) {
+        if (item.number === issueNumber || items.has(item.number)) continue;
+        items.set(item.number, {
+          id: `github-${item.number}`,
+          type: item.pull_request ? "pull_request" : "issue",
+          state: item.pull_request?.merged_at ? "merged" : item.state,
+          title: item.title,
+          url: item.html_url,
+          text: item.body?.slice(0, 1600) ?? "",
+        });
+      }
+    }
+    return { coverage, truncated: items.size > 16, items: [...items.values()].slice(0, 16) };
+  }
+
+  async ensureInformationalComment(
+    issueNumber: number,
+    key: string,
+    heading: string,
+    body: string,
+  ) {
     const path = `${this.#base}/issues/${issueNumber}/comments`;
-    const summaryMarker = marker(`${id}:summary`);
+    const summaryMarker = marker(key);
     for (let page = 1; ; page++) {
       const response = await this.#request(`${path}?per_page=100&page=${page}`);
       const comments = v.parse(commentListSchema, await response.json());
-      if (comments.some((comment) => comment.body?.split("\n", 1)[0] === summaryMarker)) return;
+      const existing = comments.find(
+        (comment) => comment.body?.split("\n", 1)[0] === summaryMarker,
+      );
+      if (existing) return existing.html_url;
       if (comments.length < 100) break;
     }
-    await this.#request(path, {
-      body: `${summaryMarker}\n### Submission summary\n\n${literalBlock(summary)}`,
+    const response = await this.#request(path, {
+      body: [
+        summaryMarker,
+        "<!-- skillbert:informational -->",
+        `### ${heading}`,
+        "",
+        "This informational comment does not trigger reviews or decisions.",
+        "",
+        literalBlock(body),
+      ].join("\n"),
     });
+    return v.parse(commentSchema, await response.json()).html_url;
   }
 }

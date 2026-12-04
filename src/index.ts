@@ -43,7 +43,7 @@ export default {
           "submit_skill_change",
           {
             description:
-              "Save an idea for an existing skill and create a GitHub issue. The original text is quoted verbatim.",
+              "Save an idea for a new or existing skill and create a GitHub issue. The original text is quoted verbatim.",
             inputSchema: toStandardJsonSchema(submissionInput),
           },
           async (input) => {
@@ -81,6 +81,24 @@ export default {
             return submission
               ? result(submission)
               : result({ error: "Submission not found." }, true);
+          },
+        );
+        server.registerTool(
+          "get_submission_trace",
+          {
+            description:
+              "Read a chronological page of trace events, decisions, and the saved plan for a Skillbert submission.",
+            inputSchema: toStandardJsonSchema(
+              v.object({
+                id: submissionId,
+                cursor: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(0)), 0),
+              }),
+            ),
+            annotations: { readOnlyHint: true },
+          },
+          async ({ id, cursor }) => {
+            const trace = await inbox.getTrace(id, cursor);
+            return trace ? result(trace) : result({ error: "Submission not found." }, true);
           },
         );
         server.registerTool(

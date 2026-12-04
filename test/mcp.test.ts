@@ -103,7 +103,7 @@ test("MCP returns the issue and preserves the original even without model creden
         name: "submit_skill_change",
         inputSchema: expect.objectContaining({
           type: "object",
-          required: ["requestId", "repository", "skill", "installedCommit", "original"],
+          required: ["requestId", "repository", "installedCommit", "original"],
         }),
       }),
     );
@@ -314,5 +314,241 @@ test("Pi Durable summarizes a submission through Radius in the Worker runtime", 
     expect(comments[0].body).toContain(summary);
   } finally {
     await worker.dispose();
+  }
+}, 15_000);
+
+test("the triage pipeline saves a restartable plan before publishing the plan summary", async () => {
+  const persistencePath = await mkdtemp(join(tmpdir(), "skillbert-triage-"));
+  const baseSha = "b".repeat(40);
+  const skillPath = "skills/integrate/SKILL.md";
+  const comments: Array<{ body: string; html_url: string }> = [];
+  const calls: string[] = [];
+  const planSummaryStarted = Promise.withResolvers<void>();
+  const planSummaryAllowed = Promise.withResolvers<void>();
+  const mock: V4FetchHandler = async (request) => {
+    const url = new URL(request.url);
+    const method = request.method;
+    calls.push(`${method} ${url.hostname}${url.pathname}`);
+    if (url.hostname === "api.github.com") {
+      if (url.pathname === "/repos/test/skills/issues" && method === "POST") {
+        const { body } = (await request.json()) as { body: string };
+        return FixtureResponse.json({
+          number: 12,
+          html_url: "https://github.com/test/skills/issues/12",
+          body,
+        });
+      }
+      if (url.pathname === "/repos/test/skills/issues/12/comments") {
+        if (method === "GET") return FixtureResponse.json(comments);
+        const { body } = (await request.json()) as { body: string };
+        const comment = {
+          body,
+          html_url: `https://github.com/test/skills/issues/12#issuecomment-${comments.length + 1}`,
+        };
+        comments.push(comment);
+        return FixtureResponse.json(comment, { status: 201 });
+      }
+      if (url.pathname === "/search/issues")
+        return FixtureResponse.json({
+          items: [
+            {
+              number: 13,
+              title: "Optional verification of integrate",
+              body: "Existing ideas for integrate.",
+              html_url: "https://github.com/test/skills/issues/13",
+              state: "open",
+            },
+          ],
+        });
+    }
+    if (url.hostname === "app.daytona.io") {
+      if (method === "GET") return new FixtureResponse(null, { status: 404 });
+      if (url.pathname === "/api/sandbox") {
+        const config = (await request.json()) as { autoDeleteInterval: number };
+        expect(config.autoDeleteInterval).toBe(-1);
+        return FixtureResponse.json({ id: "sandbox-1", state: "started" });
+      }
+      if (url.pathname === "/api/sandbox/sandbox-1/stop")
+        return new FixtureResponse(null, { status: 204 });
+    }
+    if (
+      url.hostname === "proxy.app.daytona.io" &&
+      url.pathname === "/toolbox/sandbox-1/process/execute"
+    ) {
+      return FixtureResponse.json({
+        exitCode: 0,
+        result: JSON.stringify({
+          baseSha,
+          installedSha: input.installedCommit,
+          files: [
+            {
+              path: skillPath,
+              blobSha: "c".repeat(40),
+              source:
+                "---\nname: integrate\ndescription: Land a branch\n---\nMerge the reviewed branch.",
+            },
+          ],
+          changes: "+Merge the reviewed branch.",
+          changesTruncated: false,
+        }),
+      });
+    }
+    if (url.hostname === "radius.pi.dev" && url.pathname === "/v1/decision") {
+      const body = (await request.json()) as {
+        model: string;
+        context: { questions: Record<string, unknown> };
+      };
+      expect(body.model).toBe("clef-flash");
+      return FixtureResponse.json({
+        answers: Object.hasOwn(body.context.questions, "placement")
+          ? {
+              placement: {
+                type: "choice",
+                choice: "skill-1",
+                probabilities: { "skill-1": 0.9, create_new_skill: 0.08, no_work_needed: 0.02 },
+                confidence: 0.92,
+              },
+            }
+          : { "github-13": { type: "bool", probability: 0.8, confidence: 0.9 } },
+      });
+    }
+    if (url.hostname === "radius.pi.dev" && url.pathname === "/v1/messages") {
+      const body = (await request.json()) as { model: string; context: object };
+      const prompt = JSON.stringify(body.context);
+      let output: unknown;
+      if (prompt.includes("input skill")) {
+        expect(body.model).toBe("deepseek-v4.1-flash");
+        output = [
+          {
+            id: "skill-1",
+            trigger: null,
+            outcome: "Merge the reviewed branch.",
+            exclusion: null,
+            quotes: ["Merge the reviewed branch."],
+          },
+        ];
+      } else if (prompt.includes("Select only relevant")) {
+        expect(body.model).toBe("deepseek-v4.1-flash");
+        output = { relevantChanges: [`${skillPath} describes merging the reviewed branch.`] };
+      } else if (prompt.includes("Review the Clef Flash")) {
+        expect(body.model).toBe("gemini-4-neon");
+        output = {
+          action: "proceed",
+          reason: "Verification belongs in the existing merge workflow.",
+          evidence: [skillPath],
+        };
+      } else if (prompt.includes("Plan the change")) {
+        expect(body.model).toBe("gemini-4-neon");
+        output = {
+          type: "plan",
+          goal: "Verify before merging.",
+          files: [{ path: skillPath, change: "Add a verification step." }],
+          verification: ["check:skills"],
+        };
+      } else if (prompt.includes("Summarize this saved implementation plan")) {
+        expect(body.model).toBe("deepseek-v4.1-flash");
+        planSummaryStarted.resolve();
+        await planSummaryAllowed.promise;
+        output = "Add a verification step to integrate and run the skill check.";
+      } else {
+        expect(body.model).toBe("cheap");
+        output = "The submission reports that integrate may skip verification.";
+      }
+      const result = typeof output === "string" ? output : JSON.stringify(output);
+      const events = [
+        { type: "text_start", contentIndex: 0 },
+        { type: "text_end", contentIndex: 0, content: result },
+        {
+          type: "done",
+          reason: "stop",
+          usage: {
+            input: 100,
+            output: 100,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 200,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+        },
+      ];
+      return new FixtureResponse(
+        events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+        {
+          headers: { "Content-Type": "text/event-stream" },
+        },
+      );
+    }
+    return new FixtureResponse(null, { status: 404 });
+  };
+  const bindings = { RADIUS_API_KEY: "test-radius-key", DAYTONA_API_KEY: "test-daytona-key" };
+  let worker = runtime(mock, bindings, persistencePath);
+  try {
+    const requestId = crypto.randomUUID();
+    await call(worker, "submit_skill_change", { ...input, requestId });
+    const tracePages = async () => {
+      const trace = await call(worker, "get_submission_trace", { id: requestId });
+      const events: Array<{ stage: string; phase: string }> = [...trace.events];
+      let cursor = trace.nextCursor;
+      while (cursor !== undefined) {
+        const next = await call(worker, "get_submission_trace", { id: requestId, cursor });
+        expect(next.nextCursor).not.toBe(cursor);
+        events.push(...next.events);
+        cursor = next.nextCursor;
+      }
+      return { status: trace.status, plan: trace.plan, events };
+    };
+    await Promise.race([
+      planSummaryStarted.promise,
+      Bun.sleep(4_000).then(async () => {
+        const status = await call(worker, "get_submission", { id: requestId });
+        const trace = await tracePages();
+        throw new Error(
+          `The plan summary did not start: ${JSON.stringify({ calls, status, trace })}`,
+        );
+      }),
+    ]);
+    const checkpoint = await call(worker, "get_submission", { id: requestId });
+    expect(checkpoint).toMatchObject({
+      status: "plan_ready",
+      stage: "summarize_plan",
+      plan: { baseSha, sandboxId: "sandbox-1", plan: { files: [{ path: skillPath }] } },
+    });
+    expect(comments).toHaveLength(2);
+    planSummaryAllowed.resolve();
+
+    for (let attempt = 0; comments.length < 3 && attempt < 50; attempt++) await Bun.sleep(70);
+    expect(comments).toHaveLength(3);
+    expect(comments[2].body).toContain("<!-- skillbert:informational -->");
+    expect(comments[2].body).toContain("does not trigger reviews or decisions");
+    expect(comments[2].body).toContain(
+      "Add a verification step to integrate and run the skill check.",
+    );
+    const trace = await tracePages();
+    expect(
+      trace.events.filter((event) => event.phase === "completed").map((event) => event.stage),
+    ).toEqual(
+      expect.arrayContaining([
+        "repository_evidence",
+        "filter_related_work",
+        "placement",
+        "interpretation",
+        "plan_checkpoint",
+      ]),
+    );
+    expect(JSON.stringify(trace)).not.toContain("test-daytona-key");
+    expect(JSON.stringify(trace)).not.toContain("test-radius-key");
+
+    await worker.dispose();
+    worker = runtime(mock, bindings, persistencePath);
+    expect(await call(worker, "get_submission", { id: requestId })).toMatchObject({
+      status: "plan_ready",
+      plan: { planId: checkpoint.plan.planId, baseSha, sandboxId: "sandbox-1" },
+    });
+    expect(calls.filter((entry) => entry.includes("/process/execute"))).toHaveLength(1);
+    expect(comments).toHaveLength(3);
+  } finally {
+    planSummaryAllowed.resolve();
+    await worker.dispose();
+    await rm(persistencePath, { recursive: true, force: true });
   }
 }, 15_000);

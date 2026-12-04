@@ -20,7 +20,8 @@
     "@modelcontextprotocol/server": "2.4.0",
     "@valibot/to-json-schema": "1.8.1",
     "agents": "0.34.1",
-    "valibot": "1.4.2"
+    "valibot": "1.4.2",
+    "yaml": "2.9.0"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",

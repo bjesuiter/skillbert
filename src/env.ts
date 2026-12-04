@@ -9,4 +9,6 @@ export interface SkillbertEnv {
   GITHUB_TOKEN?: string;
   PI_MODEL?: string;
   RADIUS_API_KEY?: string;
+  DAYTONA_API_KEY?: string;
+  DAYTONA_SNAPSHOT?: string;
 }
